@@ -200,6 +200,15 @@ if TYPE_CHECKING:
     VLLM_DEEPSEEK_V41_B12X: bool = False
     VLLM_DSV41_INDEXER_TP4: bool = False
     VLLM_DSV41_INLINE_WOB_QUANT: bool = False
+    VLLM_DSV41_SM89_FAST_MXFP8: bool = False
+    VLLM_DSV41_SM89_FAST_INDEXER: bool = False
+    VLLM_DSV41_SM89_W4A8_MOE: bool = False
+    VLLM_DSV41_SM89_MOE_CSF: bool = False
+    VLLM_DSV41_SM89_B12X_PCIE_AR: bool = False
+    VLLM_DSV41_SM89_PCIE_AR_MODE: str = "auto"
+    VLLM_DSV41_SM89_PCIE_AR_MAX_BYTES: int = 84_000_000
+    VLLM_DSV41_SM89_B12X_INDEXER_DECODE: bool = False
+    VLLM_DSV41_SM89_RS_ATTN: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
     VLLM_TPU_USING_PATHWAYS: bool = False
@@ -1757,6 +1766,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_INLINE_WOB_QUANT": lambda: bool(
         int(os.getenv("VLLM_DSV41_INLINE_WOB_QUANT", "0"))
+    ),
+    # Use SM89 CUDA PTX MXFP8 GEMM kernels for DeepSeek-V4.1 dense linear layers.
+    "VLLM_DSV41_SM89_FAST_MXFP8": lambda: bool(
+        int(os.getenv("VLLM_DSV41_SM89_FAST_MXFP8", "0"))
+    ),
+    # Use SM89 8Q/CTA FP8-MMA CUDA kernel for DeepSeek-V4.1 MXFP4 sparse indexer.
+    "VLLM_DSV41_SM89_FAST_INDEXER": lambda: bool(
+        int(os.getenv("VLLM_DSV41_SM89_FAST_INDEXER", "0"))
+    ),
+    # Use SM89 native W4A8 MXFP4 MoE kernels for DeepSeek-V4.1 routed experts.
+    "VLLM_DSV41_SM89_W4A8_MOE": lambda: bool(
+        int(os.getenv("VLLM_DSV41_SM89_W4A8_MOE", "0"))
+    ),
+    # Enable lossless 1-bit CSF scale compression for SM89 b12x MXFP4 MoE weights.
+    "VLLM_DSV41_SM89_MOE_CSF": lambda: bool(
+        int(os.getenv("VLLM_DSV41_SM89_MOE_CSF", "0"))
+    ),
+    # Enable b12x.comm.pcie dual-4-switch CE-DMA AllReduce on SM89 TP groups.
+    "VLLM_DSV41_SM89_B12X_PCIE_AR": lambda: bool(
+        int(os.getenv("VLLM_DSV41_SM89_B12X_PCIE_AR", "0"))
+    ),
+    # Wire codec for B12xPcieAllReduce: auto/bf16/i8_ring/i6_ring/mx_ring/ring.
+    "VLLM_DSV41_SM89_PCIE_AR_MODE": lambda: os.getenv(
+        "VLLM_DSV41_SM89_PCIE_AR_MODE", "auto"
+    ),
+    # Max payload bytes for B12xPcieAllReduce (default ~80 MiB = M8192x5120 BF16).
+    "VLLM_DSV41_SM89_PCIE_AR_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_DSV41_SM89_PCIE_AR_MAX_BYTES", "84000000")
+    ),
+    # Use b12x.attention.dsa_indexer fused logits+TopK on SM89 decode (active_width).
+    "VLLM_DSV41_SM89_B12X_INDEXER_DECODE": lambda: bool(
+        int(os.getenv("VLLM_DSV41_SM89_B12X_INDEXER_DECODE", "0"))
+    ),
+    # Enable Row-Sharded Encoder Attention (replicated 64H on token-sharded rows)
+    # for DeepSeek-V4.1 encoder layers (0..19) on TP8 SM89.
+    "VLLM_DSV41_SM89_RS_ATTN": lambda: bool(
+        int(os.getenv("VLLM_DSV41_SM89_RS_ATTN", "0"))
     ),
     # Allow use of FlashInfer MxInt4 MoE kernels for fused moe ops.
     "VLLM_USE_FLASHINFER_MOE_INT4": lambda: bool(

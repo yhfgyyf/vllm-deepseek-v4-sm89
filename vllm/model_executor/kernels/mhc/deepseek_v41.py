@@ -5,6 +5,7 @@
 import torch
 
 from vllm.model_executor.kernels import deepseek_v41_b12x
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
@@ -130,9 +131,10 @@ def mhc_pre_delayed_tilelang(
         or not norm_weight.is_contiguous()
     ):
         raise ValueError("mHC input normalization weight must be BF16 [hidden].")
+    b12x_max_tokens = 1024 if current_platform.is_device_capability(89) else 32
     if (
         deepseek_v41_b12x.enabled()
-        and 0 < tokens <= 32
+        and 0 < tokens <= b12x_max_tokens
         and hidden == 5120
         and width == streams * hidden
         and x.data_ptr() == residual.data_ptr()
@@ -250,6 +252,37 @@ def mhc_post_pre_delayed(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse small batches; retain the native TF32x3 projection above 32 tokens."""
     from .tilelang import mhc_fused_post_pre_delayed_tilelang, mhc_post_tilelang
+
+    tokens, streams, hidden = residual.shape
+    b12x_max_tokens = 1024 if current_platform.is_device_capability(89) else 32
+    if (
+        deepseek_v41_b12x.enabled()
+        and 0 < tokens <= b12x_max_tokens
+        and streams == 4
+        and hidden == 5120
+        and pre_mix is not None
+        and norm_weight is not None
+        and hc_pre_eps == hc_sinkhorn_eps
+        and hc_post_mult_value == 2.0
+        and sinkhorn_repeat == 20
+        and fn.shape == (24, 4 * hidden)
+    ):
+        result = deepseek_v41_b12x.try_mhc_post_pre(
+            x,
+            residual,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            pre_mix,
+            norm_weight,
+            rms_eps,
+            hc_pre_eps,
+            norm_eps,
+        )
+        if result is not None:
+            return result
 
     args = (
         fn,

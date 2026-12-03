@@ -221,10 +221,24 @@ class AdaMxfp8LinearKernel(Mxfp8LinearKernel):
                 "Ada MXFP8 expects uint8 UE8M0 weight scales, got "
                 f"{layer.weight_scale.dtype}."
             )
-        layer.weight = Parameter(weight.t().contiguous(), requires_grad=False)
-        layer.weight_scale = Parameter(
-            layer.weight_scale.data.contiguous(), requires_grad=False
-        )
+        use_fast_cuda = envs.VLLM_DSV41_SM89_FAST_MXFP8
+        if use_fast_cuda:
+            from .ada_sm89_cuda import prepare_weight_scale_kn
+
+            layer.weight = Parameter(weight.contiguous(), requires_grad=False)
+            layer.weight_scale = Parameter(
+                layer.weight_scale.data.contiguous(), requires_grad=False
+            )
+            layer._ada_mxfp8_weight_scale_kn = prepare_weight_scale_kn(
+                layer.weight_scale.data
+            )
+        else:
+            layer.weight = Parameter(weight.t().contiguous(), requires_grad=False)
+            layer.weight_scale = Parameter(
+                layer.weight_scale.data.contiguous(), requires_grad=False
+            )
+            layer._ada_mxfp8_weight_scale_kn = None
+        layer._ada_mxfp8_use_fast_cuda = use_fast_cuda
         layer._ada_mxfp8_input_size = input_size
         layer._ada_mxfp8_output_size = output_size
 
@@ -259,6 +273,65 @@ class AdaMxfp8LinearKernel(Mxfp8LinearKernel):
             )
         return xq, x_scale, quantized.orig_dtype, quantized.orig_shape
 
+    @staticmethod
+    def _apply_fast_cuda(
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None,
+        input_size: int,
+        output_size: int,
+    ) -> torch.Tensor:
+        from .ada_sm89_cuda import (
+            mxfp8_linear_sm89_cuda,
+            prepare_weight_scale_kn,
+            quantize_mxfp8_kn,
+        )
+
+        quantized = as_quantized_activation(x, kMxfp8Dynamic)
+        if quantized is None:
+            assert isinstance(x, torch.Tensor)
+            input_shape = x.shape
+            output_dtype = x.dtype
+            x_2d = x.reshape(-1, input_size)
+            rows = x_2d.shape[0]
+            if (
+                envs.VLLM_DEEPSEEK_V41_B12X
+                and bias is None
+                and output_dtype == torch.bfloat16
+                and 0 < rows <= 64
+            ):
+                from vllm.model_executor.kernels.deepseek_v41_b12x import (
+                    try_mxfp8_sm89_decode,
+                )
+
+                out = try_mxfp8_sm89_decode(
+                    x_2d,
+                    layer.weight,
+                    layer.weight_scale,
+                    layer_id=id(layer),
+                )
+                if out is not None:
+                    return out.view(*input_shape[:-1], output_size)
+            xq, x_scale_kn = quantize_mxfp8_kn(x_2d, min_amax=1e-4)
+        else:
+            input_shape = quantized.orig_shape
+            output_dtype = quantized.orig_dtype
+            xq = quantized.data.reshape(-1, input_size).contiguous()
+            x_scale_rm = quantized.scale.reshape(
+                -1, input_size // MXFP8_BLOCK_SIZE
+            ).contiguous()
+            x_scale_kn = prepare_weight_scale_kn(x_scale_rm)
+
+        out = mxfp8_linear_sm89_cuda(
+            xq,
+            layer.weight,
+            x_scale_kn,
+            layer._ada_mxfp8_weight_scale_kn,
+            output_dtype,
+            bias=bias,
+        )
+        return out.view(*input_shape[:-1], output_size)
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
@@ -267,6 +340,8 @@ class AdaMxfp8LinearKernel(Mxfp8LinearKernel):
     ) -> torch.Tensor:
         input_size = layer._ada_mxfp8_input_size
         output_size = layer._ada_mxfp8_output_size
+        if getattr(layer, "_ada_mxfp8_use_fast_cuda", False):
+            return self._apply_fast_cuda(layer, x, bias, input_size, output_size)
         inline_quant = (
             envs.VLLM_DSV41_INLINE_WOB_QUANT
             and isinstance(x, torch.Tensor)

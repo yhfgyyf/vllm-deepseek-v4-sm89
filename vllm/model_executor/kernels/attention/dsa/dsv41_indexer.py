@@ -15,6 +15,7 @@ import os
 
 import torch
 
+from vllm import envs
 from vllm.triton_utils import tl, triton
 
 INDEX_HEADS = 32
@@ -533,6 +534,26 @@ def _logits_launch_grid(
     return rows, tile_programs
 
 
+@functools.cache
+def _is_sm89_device(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (8, 9)
+
+
+def _use_sm89_fast_indexer(k_cache: torch.Tensor) -> bool:
+    if not envs.VLLM_DSV41_SM89_FAST_INDEXER or k_cache.device.type != "cuda":
+        return False
+    index = (
+        k_cache.device.index
+        if k_cache.device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    return (
+        _is_sm89_device(index)
+        and (k_cache.stride(0) & 15) == 0
+        and (k_cache.data_ptr() & 15) == 0
+    )
+
+
 def dsv41_mxfp4_dense_logits(
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
@@ -569,6 +590,23 @@ def dsv41_mxfp4_dense_logits(
     logits = _prepare_logits_out(q_values, rows, width, out)
     if rows == 0 or width == 0:
         return logits
+    if _use_sm89_fast_indexer(k_cache):
+        from .dsv41_indexer_sm89_cuda import dsv41_mxfp4_indexer_logits_sm89
+
+        return dsv41_mxfp4_indexer_logits_sm89(
+            q_values,
+            q_scales,
+            k_cache,
+            weights,
+            block_tables,
+            row_ends,
+            logits,
+            row_starts=row_starts,
+            cu_seq_lens=cu_seq_lens,
+            token_to_seq=token_to_seq,
+            row_repeat=row_repeat,
+            row_offset=row_offset,
+        )
     fp4_dot, block_n, num_stages = _logits_config(q_values.device)
     grid = _logits_launch_grid(rows, width, block_n)
     q_predecoded = not fp4_dot and _use_q_predecode(q_values.device)
@@ -653,6 +691,24 @@ def dsv41_mxfp4_candidate_logits(
     logits = _prepare_logits_out(q_values, rows, width, out)
     if rows == 0 or width == 0:
         return logits
+    if _use_sm89_fast_indexer(k_cache):
+        from .dsv41_indexer_sm89_cuda import dsv41_mxfp4_indexer_logits_sm89
+
+        return dsv41_mxfp4_indexer_logits_sm89(
+            q_values,
+            q_scales,
+            k_cache,
+            weights,
+            block_tables,
+            row_ends,
+            logits,
+            row_starts=row_starts,
+            cu_seq_lens=cu_seq_lens,
+            token_to_seq=token_to_seq,
+            candidates=candidates,
+            row_repeat=row_repeat,
+            row_offset=row_offset,
+        )
     fp4_dot, block_n, num_stages = _logits_config(q_values.device)
     grid = _logits_launch_grid(rows, width, block_n)
     q_predecoded = not fp4_dot and _use_q_predecode(q_values.device)

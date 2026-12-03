@@ -122,3 +122,61 @@ def test_inline_wo_b_quant_preserves_output_and_fresh_graph(monkeypatch, rows):
     torch.testing.assert_close(
         kernel.apply_weights(layer, strided), expected, rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize(
+    ("rows", "input_size", "output_size"),
+    [
+        (7, 288, 127),
+        (32, 5120, 1792),
+        (129, 1280, 4096),
+        (257, 5120, 4608),
+    ],
+)
+@torch.inference_mode()
+def test_ada_mxfp8_sm89_fast_cuda_parity_and_graph(
+    monkeypatch, rows: int, input_size: int, output_size: int
+) -> None:
+    """SM89 CUDA PTX MXFP8 path matches Triton baseline and CUDA Graph replay."""
+    torch.manual_seed(0)
+    weight = (
+        torch.randn(output_size, input_size, dtype=torch.bfloat16, device="cuda")
+        * input_size**-0.5
+    )
+    wq, ws = _mxfp8_e4m3_quantize_torch(weight, min_amax=1e-4)
+    x = torch.randn(rows, input_size, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(output_size, dtype=torch.bfloat16, device="cuda") * 0.01
+
+    def make_layer():
+        layer = torch.nn.Module()
+        layer.params_dtype = torch.bfloat16
+        layer.weight = torch.nn.Parameter(wq.clone(), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(ws.clone(), requires_grad=False)
+        return layer
+
+    kernel = AdaMxfp8LinearKernel(
+        Mxfp8LinearLayerConfig(
+            weight_shape=(output_size, input_size), model_profile="deepseek_v41"
+        )
+    )
+    monkeypatch.setenv("VLLM_DSV41_SM89_FAST_MXFP8", "0")
+    ref_layer = make_layer()
+    kernel.process_weights_after_loading(ref_layer)
+    expected = kernel.apply_weights(ref_layer, x, bias)
+
+    monkeypatch.setenv("VLLM_DSV41_SM89_FAST_MXFP8", "1")
+    monkeypatch.setenv("VLLM_DEEPSEEK_V41_B12X", "0")
+    fast_layer = make_layer()
+    kernel.process_weights_after_loading(fast_layer)
+    actual = kernel.apply_weights(fast_layer, x, bias)
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-2)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = kernel.apply_weights(fast_layer, x, bias)
+    x.neg_()
+    bias.neg_()
+    graph.replay()
+    torch.testing.assert_close(
+        captured, kernel.apply_weights(fast_layer, x, bias), rtol=0, atol=0
+    )

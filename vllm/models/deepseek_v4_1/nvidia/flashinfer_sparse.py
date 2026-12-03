@@ -294,8 +294,13 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
                 ),
             )
         max_global_slots = self.index_topk if self.compress_ratio else 0
+        max_local_tokens = (
+            (self.max_num_batched_tokens + self._rs_tp_size - 1) // self._rs_tp_size
+            if getattr(self, "use_rs_attn", False)
+            else self.max_num_batched_tokens
+        )
         workspace_bytes = _native_workspace_size_upper_bound(
-            self.max_num_batched_tokens,
+            max_local_tokens,
             self.n_local_heads,
             self.window_size,
             max_swa_slots,
@@ -307,9 +312,9 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
-        if num_heads not in (8, 16, 32):
+        if num_heads not in (8, 16, 32, 64):
             raise ValueError(
-                "DeepSeek V4.1 native attention supports 8, 16, or 32 "
+                "DeepSeek V4.1 native attention supports 8, 16, 32, or 64 "
                 f"local query heads, got {num_heads}."
             )
         return num_heads
@@ -477,4 +482,95 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
                 positions[prefill_slice],
                 grouped_output,
                 decode_tokens,
+            )
+
+    def forward_mqa_slice(
+        self,
+        q_local: torch.Tensor,
+        positions_local: torch.Tensor,
+        output_local: torch.Tensor,
+        rs_start: int,
+        rs_end: int,
+    ) -> None:
+        """Row-sharded sparse MLA over global token range `[rs_start, rs_end)`."""
+        if output_local.shape != q_local.shape or output_local.dtype != q_local.dtype:
+            raise ValueError("V4.1 native attention output must match BF16 Q.")
+        group_dim = q_local.shape[1] * q_local.shape[2] // self.n_local_groups
+        grouped_output = output_local.view(
+            self.n_local_groups, q_local.shape[0], group_dim
+        )
+        attn_metadata = get_forward_context().attn_metadata
+        if attn_metadata is None:
+            output_local.zero_()
+            return
+        if not isinstance(attn_metadata, dict):
+            raise RuntimeError("V4.1 attention requires per-layer metadata.")
+        swa_metadata = cast(
+            "DeepseekSparseSWAMetadata | None",
+            attn_metadata.get(self.swa_cache_layer.prefix),
+        )
+        if swa_metadata is None:
+            raise RuntimeError("V4.1 SWA metadata is missing.")
+
+        swa_only = self.compress_ratio == 0
+        global_metadata = cast(
+            "DeepseekV41SparseMLAMetadata | None",
+            attn_metadata.get(self.compressed_cache_prefix)
+            if self.compressed_cache_prefix is not None
+            else None,
+        )
+        if not swa_only and global_metadata is None:
+            raise RuntimeError("V4.1 global-cache metadata is missing.")
+        global_cache = None if swa_only else self._compressed_kv_cache()
+        swa_cache = self.swa_cache_layer.kv_cache
+
+        decode_tokens = swa_metadata.num_decode_tokens
+        d0 = max(rs_start, 0)
+        d1 = min(rs_end, decode_tokens)
+        if d1 > d0:
+            if swa_metadata.decode_swa_indices is None:
+                raise RuntimeError("V4.1 decode SWA slots are missing.")
+            loc = slice(d0 - rs_start, d1 - rs_start)
+            glob = slice(d0, d1)
+            global_slots = (
+                None
+                if swa_only
+                else self._global_slots(global_metadata, swa_metadata, glob)  # type: ignore[arg-type]
+            )
+            self._run_native(
+                q_local[loc],
+                swa_cache,
+                global_cache,
+                swa_metadata.decode_swa_indices[glob],
+                global_slots,
+                output_local[loc],
+                positions_local[loc],
+                grouped_output,
+                d0 - rs_start,
+            )
+
+        prefill_tokens = swa_metadata.num_prefill_tokens
+        p0 = max(rs_start, decode_tokens)
+        p1 = min(rs_end, decode_tokens + prefill_tokens)
+        if p1 > p0:
+            if swa_metadata.prefill_swa_indices is None:
+                raise RuntimeError("V4.1 prefill SWA slots are missing.")
+            loc = slice(p0 - rs_start, p1 - rs_start)
+            glob = slice(p0, p1)
+            p_rel = slice(p0 - decode_tokens, p1 - decode_tokens)
+            global_slots = (
+                None
+                if swa_only
+                else self._global_slots(global_metadata, swa_metadata, glob)  # type: ignore[arg-type]
+            )
+            self._run_native(
+                q_local[loc],
+                swa_cache,
+                global_cache,
+                swa_metadata.prefill_swa_indices[p_rel],
+                global_slots,
+                output_local[loc],
+                positions_local[loc],
+                grouped_output,
+                p0 - rs_start,
             )

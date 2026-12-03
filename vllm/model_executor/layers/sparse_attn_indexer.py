@@ -898,6 +898,26 @@ def _dsv41_native_indexer(
                     )
                     continue
 
+                if (
+                    chunk_candidates is None
+                    and next_n == 1
+                    and first == 0
+                    and envs.VLLM_DSV41_SM89_B12X_INDEXER_DECODE
+                ):
+                    from vllm.model_executor.kernels import deepseek_v41_b12x
+
+                    if deepseek_v41_b12x.try_indexer_decode_topk(
+                        q_values,
+                        q_scales,
+                        kv_cache,
+                        chunk_weights,
+                        decode_metadata.block_table[request_slice],
+                        chunk_seq_lens,
+                        chunk_topk_indices,
+                        topk=topk_tokens,
+                    ):
+                        continue
+
                 logits = dsv41_mxfp4_dense_logits(
                     q_values,
                     q_scales,

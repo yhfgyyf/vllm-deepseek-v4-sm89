@@ -147,6 +147,8 @@ class Mxfp4MoeBackend(Enum):
     # b12x backends
     B12X_MXFP4_MXFP8 = "B12X_MXFP4_MXFP8"
     B12X_MXFP4_BF16 = "B12X_MXFP4_BF16"
+    # SM89 native W4A8 MXFP4 backend (opt-in via VLLM_DSV41_SM89_W4A8_MOE)
+    SM89_W4A8_MXFP4 = "SM89_W4A8_MXFP4"
     # DeepGEMM FP8xFP4 backend (SM100+)
     DEEPGEMM_MXFP4 = "DEEPGEMM_MXFP4"
     # FlashInfer TRTLLM backends
@@ -220,6 +222,13 @@ def backend_to_kernel_cls(
         from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
 
         return [B12xExperts]
+
+    elif backend == Mxfp4MoeBackend.SM89_W4A8_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.mxfp4_w4a8_sm89_moe import (
+            Sm89Mxfp4W4A8Experts,
+        )
+
+        return [Sm89Mxfp4W4A8Experts]
 
     elif backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
@@ -875,9 +884,13 @@ def select_deepseek_v41_mxfp4_moe_backend(
 
     runner_backend = config.moe_backend
     if runner_backend == "auto":
-        if current_platform.is_device_capability_family(
-            120
-        ) or current_platform.is_device_capability(89):
+        if current_platform.is_device_capability(89):
+            backends = (
+                [Mxfp4MoeBackend.SM89_W4A8_MXFP4, Mxfp4MoeBackend.MARLIN]
+                if envs.VLLM_DSV41_SM89_W4A8_MOE
+                else [Mxfp4MoeBackend.MARLIN]
+            )
+        elif current_platform.is_device_capability_family(120):
             backends = [Mxfp4MoeBackend.MARLIN]
         else:
             backends = []
@@ -933,9 +946,8 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
         return hidden_size, intermediate_size
-    if backend in B12X_BACKENDS:
-        # b12x plans for the exact model dimensions. B12xExperts validates the
-        # required MXFP4 block alignment before selecting the backend.
+    if backend in B12X_BACKENDS or backend == Mxfp4MoeBackend.SM89_W4A8_MXFP4:
+        # Exact model dimensions (validated for K32 alignment by the kernel).
         return hidden_size, intermediate_size
     if backend == Mxfp4MoeBackend.EMULATION:
         # Emulation has no kernel tile; it only needs OCP MX block alignment so the
@@ -1688,6 +1700,26 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2_bias,
         )
 
+    if mxfp4_backend == Mxfp4MoeBackend.SM89_W4A8_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.mxfp4_w4a8_sm89_moe import (
+            prepare_sm89_w4a8_moe_scales,
+        )
+
+        # Keep raw scales on layer if b12x decode will also bind the same weights.
+        layer._sm89_raw_w13_scale = w13_weight_scale.data
+        layer._sm89_raw_w2_scale = w2_weight_scale.data
+        w13_scale_kn, w2_scale_kn = prepare_sm89_w4a8_moe_scales(
+            w13_weight_scale, w2_weight_scale
+        )
+        return (
+            w13_weight.data.contiguous(),
+            w2_weight.data.contiguous(),
+            w13_scale_kn,
+            w2_scale_kn,
+            w13_bias,
+            w2_bias,
+        )
+
     if mxfp4_backend == Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4:
         return (
             w13_weight.data,
@@ -2196,7 +2228,10 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
-    if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+    if mxfp4_backend in (
+        Mxfp4MoeBackend.B12X_MXFP4_MXFP8,
+        Mxfp4MoeBackend.SM89_W4A8_MXFP4,
+    ):
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,

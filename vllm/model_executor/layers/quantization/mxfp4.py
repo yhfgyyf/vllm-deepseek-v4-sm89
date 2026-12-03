@@ -1188,13 +1188,18 @@ class DeepseekV41Mxfp4MoEMethod(Mxfp4MoEMethod):
                 moe_parallel_config=moe_parallel_config,
             )
         )
+        if self.mxfp4_backend == Mxfp4MoeBackend.SM89_W4A8_MXFP4:
+            return hidden_size, round_up(intermediate_size_per_partition, 32)
         return hidden_size, round_up(intermediate_size_per_partition, 64)
 
     def get_fused_moe_quant_config(
         self,
         layer: RoutedExperts,
     ) -> FusedMoEQuantConfig | None:
-        if self.mxfp4_backend != Mxfp4MoeBackend.MARLIN:
+        if self.mxfp4_backend not in (
+            Mxfp4MoeBackend.MARLIN,
+            Mxfp4MoeBackend.SM89_W4A8_MXFP4,
+        ):
             return super().get_fused_moe_quant_config(layer)
 
         from vllm.model_executor.layers.fused_moe.config import (

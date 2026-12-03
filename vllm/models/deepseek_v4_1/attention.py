@@ -40,16 +40,24 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.model_loader.weight_utils import make_attention_sink
+from vllm.model_executor.model_loader.weight_utils import (
+    default_weight_loader,
+    make_attention_sink,
+)
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.models.deepseek_v4_1.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v4_1.compressor import DeepseekCompressor
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import (
     execute_in_parallel,
@@ -196,6 +204,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """Platform-specific sparse MLA forward; writes attention into `output`."""
         raise NotImplementedError
 
+    def forward_mqa_slice(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        output: torch.Tensor,
+        rs_start: int,
+        rs_end: int,
+    ) -> None:
+        """Sparse MLA forward on a row-sharded token slice `[rs_start:rs_end]`."""
+        raise NotImplementedError
+
     @abstractmethod
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Inverse-RoPE + wo_a + wo_b output projection (platform-specific)."""
@@ -216,19 +235,34 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         tp_size = get_tensor_model_parallel_world_size()
         layer_id = extract_layer_index(prefix)
         self.layer_id = layer_id
+        parallel_config = vllm_config.parallel_config
+        self.use_rs_attn = (
+            envs.VLLM_DSV41_SM89_RS_ATTN
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(89)
+            and tp_size > 1
+            and layer_id < 20
+            and not parallel_config.enable_expert_parallel
+        )
+        self._rs_tp_size = tp_size
+        self._rs_tp_rank = get_tensor_model_parallel_rank() if tp_size > 1 else 0
 
         self.prefix = prefix  # Alias for compatibility with compressor
         self.hidden_size = config.hidden_size
         self.n_heads = config.num_attention_heads
         assert self.n_heads % tp_size == 0
-        self.n_local_heads = self.n_heads // tp_size
+        self.n_local_heads = (
+            self.n_heads if self.use_rs_attn else self.n_heads // tp_size
+        )
         self.q_lora_rank = config.q_lora_rank
         self.o_lora_rank = config.o_lora_rank
         self.head_dim = config.head_dim
         self.rope_head_dim = config.qk_rope_head_dim
         self.nope_head_dim = self.head_dim - self.rope_head_dim
         self.n_groups = config.o_groups
-        self.n_local_groups = self.n_groups // tp_size
+        self.n_local_groups = (
+            self.n_groups if self.use_rs_attn else self.n_groups // tp_size
+        )
         self.window_size = config.sliding_window
         self.index_topk = config.index_topk
         # Extra CED retention is only needed for bidirectional image spans.
@@ -294,6 +328,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Sink padded to the same head count, initialized to -inf (no sink
         # effect). Weight loading fills the first n_local_heads slots.
         self.attn_sink = make_attention_sink(self.padded_heads, torch.float32)
+        if self.use_rs_attn:
+            self.attn_sink.weight_loader = default_weight_loader
 
         self.fused_wqa_wkv = MergedColumnParallelLinear(
             self.hidden_size,
@@ -311,6 +347,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wq_b",
+            disable_tp=self.use_rs_attn,
         )
 
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
@@ -321,6 +358,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_a",
+            disable_tp=self.use_rs_attn,
         )
         self.wo_a.is_bmm = True
         self.wo_a.bmm_batch_size = self.n_local_groups
@@ -334,6 +372,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             quant_config=quant_config,
             return_bias=False,
             prefix=f"{prefix}.wo_b",
+            disable_tp=self.use_rs_attn,
+            reduce_results=not self.use_rs_attn,
         )
 
         # Initialize rotary embedding before the indexer/compressor consume it.
@@ -557,6 +597,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     ) -> torch.Tensor:
         # Allocate at the backend head count and slice if a backend pads heads.
         num_tokens = hidden_states.shape[0]
+        if self.use_rs_attn:
+            return self._forward_rs_attn(hidden_states, positions)
+
         o_padded = torch.empty(
             (num_tokens, self.padded_heads, self.head_dim),
             dtype=hidden_states.dtype,
@@ -584,6 +627,116 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         # Inverse-RoPE + wo_a + wo_b output projection (platform-specific).
         return self._o_proj(o, positions)
+
+    @staticmethod
+    def _slice_qr(
+        qr: torch.Tensor | QuantizedActivation, start: int, end: int
+    ) -> torch.Tensor | QuantizedActivation:
+        if isinstance(qr, QuantizedActivation):
+            data = qr.data[start:end].contiguous()
+            scale = qr.scale[start:end].contiguous()
+            orig_shape = torch.Size((end - start, *qr.orig_shape[1:]))
+            return QuantizedActivation(
+                data, scale, qr.orig_dtype, orig_shape, qr.quant_key
+            )
+        return qr[start:end].contiguous()
+
+    def _forward_rs_attn(
+        self, hidden_states: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Row-sharded encoder attention: replicated 64H on 1/TP token shards."""
+        num_tokens = hidden_states.shape[0]
+        tp_size = self._rs_tp_size
+        tp_rank = self._rs_tp_rank
+        shard_len = (num_tokens + tp_size - 1) // tp_size
+        rs_start = min(tp_rank * shard_len, num_tokens)
+        rs_end = min((tp_rank + 1) * shard_len, num_tokens)
+        local_tokens = rs_end - rs_start
+
+        qr_kv, kv_score, indexer_weights = self._run_parallel_input_projections(
+            hidden_states
+        )
+        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+
+        attn_metadata = get_forward_context().attn_metadata
+        compressor = None if self.ced_global_kv_prebuilt else self.compressor
+        indexer = self.indexer
+
+        # 1. Insert ALL tokens' KV into replicated SWA cache (heads=0 mode).
+        if isinstance(attn_metadata, dict):
+            swa_metadata = cast(
+                "DeepseekSparseSWAMetadata | None",
+                attn_metadata.get(self.swa_cache_layer.prefix),
+            )
+            assert swa_metadata is not None
+            fused_q_rope_swa_insert(
+                kv.new_empty((num_tokens, 0, self.head_dim)),
+                kv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.swa_cache_layer.kv_cache,
+                swa_metadata.slot_mapping,
+            )
+
+        # 2. Compressor & indexer run on full tokens to keep replicated caches exact.
+        latent = compressor(kv_score, positions) if compressor is not None else None
+        if compressor is not None and latent is not None:
+            compressor.insert_cache(latent, positions, self.rotary_emb)
+        if indexer is not None:
+            index_q, index_q_scale, index_weights_out = indexer(
+                qr,
+                latent,
+                indexer_weights,
+                positions,
+                self.indexer_rotary_emb,
+                qr_scale,
+            )
+            if index_q is not None:
+                assert index_weights_out is not None
+                q_quant = (
+                    (index_q, index_q_scale) if index_q_scale is not None else index_q
+                )
+                indexer.indexer_op(hidden_states, q_quant, None, index_weights_out)
+
+        # 3. Project Q, apply RoPE, run 64-head MLA, and o_proj on local shard only.
+        if local_tokens > 0:
+            qr_local = self._slice_qr(qr, rs_start, rs_end)
+            q_local = self._wq_b_proj(qr_local, None).view(
+                local_tokens, self.n_local_heads, self.head_dim
+            )
+            if isinstance(attn_metadata, dict):
+                q_local = fused_q_rope_swa_insert(
+                    q_local,
+                    kv[rs_start:rs_end],
+                    positions[rs_start:rs_end],
+                    self.rotary_emb.cos_sin_cache,
+                    self.swa_cache_layer.kv_cache,
+                    positions.new_empty((0,), dtype=torch.int64),
+                )
+            o_local = torch.empty(
+                (local_tokens, self.padded_heads, self.head_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            self.forward_mqa_slice(
+                q_local,
+                positions[rs_start:rs_end],
+                o_local,
+                rs_start,
+                rs_end,
+            )
+            local_out = self._o_proj(
+                o_local[:, : self.n_local_heads, :], positions[rs_start:rs_end]
+            )
+        else:
+            local_out = hidden_states.new_zeros((0, self.hidden_size))
+
+        if local_tokens < shard_len:
+            padded = hidden_states.new_zeros((shard_len, self.hidden_size))
+            if local_tokens > 0:
+                padded[:local_tokens].copy_(local_out)
+            local_out = padded
+        return get_tp_group().all_gather(local_out, dim=0)[:num_tokens]
 
     @cached_property
     def _can_fuse_query_quant(self) -> bool:
