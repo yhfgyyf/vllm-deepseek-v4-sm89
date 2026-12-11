@@ -492,6 +492,167 @@ def test_deepseek_v41_nvfp4_export_keeps_ignored_experts_mxfp4(
     assert config.get_quant_method(layer, prefix) == expected
 
 
+@pytest.mark.parametrize(
+    ("ckpt_quant_cfg", "prefix", "expected"),
+    [
+        pytest.param(_DSV41_NVFP4, "model.layers.1.ffn.experts", "nvfp4", id="target"),
+        pytest.param(
+            _DSV41_NVFP4,
+            "language_model.model.layers.0.ffn.experts",
+            "nvfp4",
+            id="target-vl-prefix",
+        ),
+        pytest.param(
+            _DSV41_NVFP4, "model.layers.40.ffn.experts", "mxfp4", id="ignored-mtp0"
+        ),
+        pytest.param(
+            _DSV41_NVFP4, "model.layers.42.ffn.experts", "mxfp4", id="ignored-mtp2"
+        ),
+        pytest.param(
+            _DSV4_NVFP4_DSPARK,
+            "model.layers.41.ffn.experts",
+            "nvfp4",
+            id="quantized-mtp1",
+        ),
+        pytest.param(
+            {"moe_quant_algo": "NVFP4"},
+            "model.layers.40.ffn.experts",
+            "nvfp4",
+            id="no-ignore-list",
+        ),
+        pytest.param({}, "model.layers.1.ffn.experts", "mxfp4", id="not-nvfp4"),
+    ],
+)
+def test_deepseek_v4_1_native_nvfp4_export_dispatch(
+    monkeypatch, ckpt_quant_cfg, prefix, expected
+):
+    """SM89/SM120 `deepseek_v4_1.quant_config` dispatches NVFP4 routed experts
+    to `ModelOptNvFp4FusedMoE`, keeps ignored MTP/DSpark experts on MXFP4, and
+    leaves MXFP8 attention/shared-expert linears quantized."""
+    import vllm.model_executor.layers.quantization.modelopt as modelopt
+    import vllm.models.deepseek_v4_1.quant_config as dsv4_1_qc
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import LinearBase
+
+    hf_config = SimpleNamespace(
+        expert_dtype="fp4",
+        quantization_config={"moe_quant_algo": ckpt_quant_cfg.get("moe_quant_algo")},
+    )
+    model_config = SimpleNamespace(
+        hf_config=hf_config, hf_text_config=SimpleNamespace(num_hidden_layers=40)
+    )
+    monkeypatch.setattr(
+        dsv4_1_qc,
+        "get_current_vllm_config",
+        lambda: SimpleNamespace(model_config=model_config),
+    )
+    monkeypatch.setattr(
+        dsv4_1_qc, "DeepseekV41Mxfp4MoEMethod", lambda moe_config, **kwargs: "mxfp4"
+    )
+    monkeypatch.setattr(modelopt, "ModelOptNvFp4FusedMoE", lambda **kwargs: "nvfp4")
+
+    full_cfg = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [32, 32],
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+        "group_size": 16,
+        **ckpt_quant_cfg,
+    }
+    config = dsv4_1_qc.DeepseekV4FP8Config.from_config(full_cfg)
+    monkeypatch.setattr(config, "_get_nvfp4_config", lambda: None)
+
+    layer = RoutedExperts.__new__(RoutedExperts)
+    layer.moe_config = None
+    assert config.get_quant_method(layer, prefix) == expected
+
+    # ModelOpt `ignore` (e.g. `*.attn.*`, `*.ffn.shared_experts.*`) excludes
+    # modules from NVFP4, NOT from native 32x32 MXFP8 linear quantization.
+    linear = LinearBase.__new__(LinearBase)
+    attn_method = config.get_quant_method(
+        linear, "language_model.model.layers.0.attn.wq_a"
+    )
+    assert isinstance(attn_method, modelopt.ModelOptLinearMethod)
+    wo_a_method = config.get_quant_method(
+        linear, "language_model.model.layers.0.attn.wo_a"
+    )
+    assert isinstance(wo_a_method, dsv4_1_qc.DeepseekV41WoALinearMethod)
+    se_method = config.get_quant_method(
+        linear, "language_model.model.layers.0.ffn.shared_experts.gate_up_proj"
+    )
+    assert isinstance(se_method, modelopt.ModelOptLinearMethod)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize(
+    "backend_name",
+    ["FLASHINFER_CUTLASS", "VLLM_CUTLASS"],
+)
+def test_nvfp4_fi_cutlass_pads_unaligned_gated_intermediate(backend_name):
+    """DeepSeek-V4.1 TP8 without EP has N_local=288 (2*N=576 % 128 != 0);
+    gated halves must be padded independently to 320 before blockscale swizzle."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+    from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+        prepare_nvfp4_moe_layer_for_fi_or_cutlass,
+    )
+
+    backend = NvFp4MoeBackend[backend_name]
+    E, H, N = 2, 512, 288
+    device = torch.device("cuda")
+    w1 = torch.full((E, N, H // 2), 1, dtype=torch.uint8, device=device)
+    w3 = torch.full((E, N, H // 2), 2, dtype=torch.uint8, device=device)
+    w13 = torch.cat([w1, w3], dim=1).contiguous()
+    w13_scale = torch.ones(
+        (E, 2 * N, H // 16), dtype=torch.float8_e4m3fn, device=device
+    )
+    w13_scale_2 = torch.ones((E,), dtype=torch.float32, device=device)
+    a13_scale = torch.ones((E, 2), dtype=torch.float32, device=device)
+    w2 = torch.full((E, H, N // 2), 3, dtype=torch.uint8, device=device)
+    w2_scale = torch.ones((E, H, N // 16), dtype=torch.float8_e4m3fn, device=device)
+    w2_scale_2 = torch.ones((E,), dtype=torch.float32, device=device)
+    a2_scale = torch.ones((E,), dtype=torch.float32, device=device)
+
+    layer = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        moe_config=SimpleNamespace(
+            intermediate_size_per_partition=N,
+            moe_parallel_config=SimpleNamespace(enable_eplb=False),
+        ),
+    )
+
+    out_w13, out_w13_s, _, _, out_w2, out_w2_s, _, _ = (
+        prepare_nvfp4_moe_layer_for_fi_or_cutlass(
+            backend=backend,
+            layer=layer,
+            w13=w13,
+            w13_scale=w13_scale,
+            w13_scale_2=w13_scale_2,
+            a13_scale=a13_scale,
+            w2=w2,
+            w2_scale=w2_scale,
+            w2_scale_2=w2_scale_2,
+            a2_scale=a2_scale,
+            is_act_and_mul=True,
+        )
+    )
+    assert layer.moe_config.intermediate_size_per_partition == 320
+    assert out_w13.shape == (E, 640, H // 2)
+    assert out_w13_s.shape == (E, 640, H // 16)
+    assert out_w2.shape == (E, H, 160)
+    assert out_w2_s.shape == (E, H, 20)
+    # Padded tails are zeroed and halves stay in the backend's expected order.
+    first_val = 2 if backend == NvFp4MoeBackend.FLASHINFER_CUTLASS else 1
+    second_val = 1 if backend == NvFp4MoeBackend.FLASHINFER_CUTLASS else 2
+    assert (out_w13[:, :N, :] == first_val).all()
+    assert (out_w13[:, N:320, :] == 0).all()
+    assert (out_w13[:, 320 : 320 + N, :] == second_val).all()
+    assert (out_w13[:, 320 + N :, :] == 0).all()
+    assert (out_w2[:, :, : N // 2] == 3).all()
+    assert (out_w2[:, :, N // 2 :] == 0).all()
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="DeepGEMM requires CUDA")
 @pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
 @pytest.mark.parametrize(
