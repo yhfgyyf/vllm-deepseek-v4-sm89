@@ -475,19 +475,80 @@ class NgramHashState(nn.Module):
         return output
 
 
+# e2m1 values in nibble order. Every one of them is exactly representable in
+# e4m3, so an unpacked row holds exactly the value the packed checkpoint had.
+_E2M1_LUT = (
+    torch.tensor(
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
+        dtype=torch.float32,
+    )
+    .to(torch.float8_e4m3fn)
+    .view(torch.uint8)
+)
+
+
+def _unpack_mxfp4_head_rows(shard: torch.Tensor, param: torch.nn.Parameter) -> None:
+    """Unpack FP4-packed rows (two e2m1 values per byte) into the FP8 parameter.
+
+    The low nibble holds the first column and the high nibble the second. Rows
+    are unpacked in chunks because the head tables run to hundreds of millions
+    of bytes.
+    """
+    lut = _E2M1_LUT.to(shard.device)
+    dst = param.data.view(torch.uint8)
+    num_rows, chunk = shard.shape[0], 2_000_000
+    for start in range(0, num_rows, chunk):
+        block = shard[start : start + chunk]
+        lo = lut[(block & 0x0F).long()]
+        hi = lut[(block >> 4).long()]
+        dst[start : start + block.shape[0]].copy_(
+            torch.stack((lo, hi), dim=-1).reshape(block.shape[0], param.shape[1])
+        )
+
+
 def _engram_head_shard_weight_loader(
     param: torch.nn.Parameter, loaded_weight: torch.Tensor
 ) -> None:
     """Load this rank's complete head buckets. ue8m0 scales arrive as
-    float8_e8m0fnu; keep the raw bytes (the param stores uint8)."""
+    float8_e8m0fnu; keep the raw bytes (the param stores uint8).
+
+    MXFP4-quantized checkpoints store the head rows FP4-packed; unpack them into
+    the FP8 parameter, whose ue8m0 block scale the lookup kernel re-applies.
+    """
     part_rows = param.shape[0]
     if loaded_weight.dtype == torch.float8_e8m0fnu:
         loaded_weight = loaded_weight.view(torch.uint8)
     shard = loaded_weight.narrow(0, param.engram_vocab_start, part_rows)
-    assert shard.shape == param.shape, (
+    if shard.shape == param.shape:
+        param.data.copy_(shard)
+        return
+    if (
+        shard.dtype == torch.uint8
+        and shard.dim() == 2
+        and shard.shape[1] * 2 == param.shape[1]
+    ):
+        _unpack_mxfp4_head_rows(shard, param)
+        return
+    raise AssertionError(
         f"engram shard {tuple(shard.shape)} does not fit param {tuple(param.shape)}"
     )
-    param.data.copy_(shard)
 
 
 # Branching on SORTED at runtime intermittently crashes Triton 3.8's

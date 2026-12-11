@@ -747,6 +747,69 @@ def test_engram_meta_initialization_does_not_allocate_host_tables(
     assert layer.weight_scale_inv.dtype == torch.uint8
 
 
+def test_engram_head_shard_weight_loader_unpacks_mxfp4():
+    """Packed MXFP4 checkpoints hold two e2m1 values per byte; loading must
+    unpack them into the FP8 parameter instead of rejecting the row width."""
+    # 16 packed columns unpack into 32 FP8 columns.
+    rows, dim, vocab_start = 16, 32, 4
+    param = torch.nn.Parameter(
+        torch.zeros(rows, dim, dtype=torch.uint8), requires_grad=False
+    )
+    param.engram_vocab_start = vocab_start
+    codes = torch.arange(16, dtype=torch.uint8)
+    packed = ((codes << 4) | codes.flip(0)).repeat(rows + 7, 1)
+    e2m1 = torch.tensor(
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ]
+    )
+    lo = e2m1[(packed[0] & 0x0F).long()]
+    hi = e2m1[(packed[0] >> 4).long()]
+    expected = (
+        torch.stack((lo, hi), dim=-1)
+        .flatten()
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .repeat(rows, 1)
+    )
+
+    engram_ops._engram_head_shard_weight_loader(param, packed)
+
+    assert torch.equal(param.data.view(torch.uint8), expected)
+
+
+def test_engram_head_shard_weight_loader_keeps_exact_shards_and_rejects_others():
+    """Matching shards still copy verbatim; unmatched widths still fail."""
+    rows, dim = 3, 8
+    param = torch.nn.Parameter(
+        torch.zeros(rows, dim, dtype=torch.uint8), requires_grad=False
+    )
+    param.engram_vocab_start = 1
+    # One row before the shard so vocabulary offsets are exercised.
+    shard = torch.arange((rows + 1) * dim, dtype=torch.uint8).reshape(rows + 1, dim)
+    engram_ops._engram_head_shard_weight_loader(param, shard)
+    assert torch.equal(param.data.view(torch.uint8), shard[1:])
+    with pytest.raises(AssertionError, match="does not fit"):
+        engram_ops._engram_head_shard_weight_loader(
+            param, torch.zeros(rows + 1, dim // 4, dtype=torch.uint8)
+        )
+
+
 @pytest.mark.parametrize(
     "tp_size,dp_size,n_heads", [(1, 4, 5), (2, 2, 5), (4, 1, 6), (8, 1, 6)]
 )
