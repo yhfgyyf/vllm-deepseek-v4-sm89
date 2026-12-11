@@ -544,6 +544,23 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
             is_gated_activation=is_gated,
         )
     else:
+        if is_act_and_mul and (w13.size(1) % 128 != 0 or w2_scale.size(2) % 4 != 0):
+            # Pad each gated half (w1/w3 or w3/w1) independently before
+            # swizzling so both 128-row w13 scales and 4-block w2 scales align
+            # without shifting the second projection (e.g. DeepSeek-V4.1 TP8
+            # without EP has N_local=288 -> padded to 320).
+            w13, w13_scale, w2, w2_scale, padded_intermediate = (
+                align_fp4_moe_weights_for_fi(
+                    w13,
+                    w13_scale,
+                    w2,
+                    w2_scale,
+                    is_act_and_mul=True,
+                    min_alignment=64,
+                )
+            )
+            layer.moe_config.intermediate_size_per_partition = padded_intermediate
+
         # Swizzle the block scales for other FI NVFP4 MoE kernels.
         w13_scale = swizzle_blockscale(w13_scale)
 

@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
-from typing import cast
+import fnmatch
+from typing import TYPE_CHECKING, cast
 
+import regex as re
 import torch
 
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.quantization import QuantSpec
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
@@ -45,6 +47,13 @@ from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.models.deepseek_v4.quant_config import (
     DeepseekV4FP8Config as DeepseekV4BaseFP8Config,
 )
+
+_EXPERTS_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.ffn\.experts$")
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptNvFp4Config,
+    )
 
 
 @register_weight_loader_v2_supported_method
@@ -152,7 +161,12 @@ class DeepseekV41WoALinearMethod(LinearMethodBase):
 
 
 class DeepseekV4FP8Config(DeepseekV4BaseFP8Config):
-    """V4.1-only 32x32 MXFP8 linear and MXFP4/MXFP8 MoE config."""
+    """V4.1-only 32x32 MXFP8 linear and MXFP4/NVFP4 MoE config."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._modelopt_ignore: tuple[str, ...] = ()
+        self._nvfp4_group_size: int = 16
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -165,6 +179,40 @@ class DeepseekV4FP8Config(DeepseekV4BaseFP8Config):
     @property
     def is_scale_e8m0(self) -> bool:
         return True
+
+    def _is_nvfp4_expert_layer(self, prefix: str) -> bool:
+        if self.moe_quant_algo != "NVFP4":
+            return False
+        match = _EXPERTS_LAYER_RE.search(prefix)
+        if match is None or not self._modelopt_ignore:
+            return True
+        # MTP/draft layers are built as layers.{num_hidden_layers + k} but are
+        # named mtp.{k} in some checkpoints.
+        model_config = get_current_vllm_config().model_config
+        num_layers = model_config.hf_text_config.num_hidden_layers
+        idx = int(match.group(1))
+        layer = f"mtp.{idx - num_layers}" if idx >= num_layers else f"layers.{idx}"
+        name = f"{layer}.ffn.experts"
+        return not any(fnmatch.fnmatchcase(name, p) for p in self._modelopt_ignore)
+
+    def _get_nvfp4_config(self) -> ModelOptNvFp4Config:
+        if self._nvfp4_config is None:
+            from vllm.model_executor.layers.quantization.modelopt import (
+                ModelOptNvFp4Config,
+            )
+
+            self._nvfp4_config = ModelOptNvFp4Config(
+                is_checkpoint_nvfp4_serialized=True,
+                kv_cache_quant_algo=None,
+                exclude_modules=[],
+                group_size=self._nvfp4_group_size,
+                quantization_args=(
+                    self.online_quantization_config.args
+                    if self.online_quantization_config is not None
+                    else None
+                ),
+            )
+        return self._nvfp4_config
 
     @classmethod
     def override_quantization_method(
@@ -201,7 +249,21 @@ class DeepseekV4FP8Config(DeepseekV4BaseFP8Config):
             )
         if config.get("expert_dtype", "fp4") != "fp4":
             raise ValueError("DeepSeek-V4.1 currently supports only FP4 experts.")
-        return cast("DeepseekV4FP8Config", super().from_config(config))
+        # ModelOpt NVFP4 exports keep the experts they `ignore` in native
+        # MXFP4 format, e.g. the bundled MTP/DSpark layers (`mtp.*`).
+        ignore = config.get("ignore")
+        moe_quant_algo = (config.get("moe_quant_algo") or "").upper() or None
+        group_size = config.get("group_size")
+        quant_config = cast("DeepseekV4FP8Config", super().from_config(config))
+        if isinstance(ignore, list):
+            quant_config._modelopt_ignore = tuple(
+                p for p in ignore if isinstance(p, str)
+            )
+        if moe_quant_algo is not None:
+            quant_config._resolved_moe_quant_algo = moe_quant_algo
+        if group_size is not None:
+            quant_config._nvfp4_group_size = int(group_size)
+        return quant_config
 
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, LinearBase):
@@ -226,5 +288,14 @@ class DeepseekV4FP8Config(DeepseekV4BaseFP8Config):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 return UnquantizedFusedMoEMethod(layer.moe_config)
+            if self._is_nvfp4_expert_layer(prefix):
+                from vllm.model_executor.layers.quantization.modelopt import (
+                    ModelOptNvFp4FusedMoE,
+                )
+
+                return ModelOptNvFp4FusedMoE(
+                    quant_config=self._get_nvfp4_config(),
+                    moe_config=layer.moe_config,
+                )
             return DeepseekV41Mxfp4MoEMethod(layer.moe_config)
         return super().get_quant_method(layer, prefix)
