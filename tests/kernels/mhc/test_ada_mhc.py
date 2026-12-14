@@ -59,3 +59,33 @@ def test_ada_mhc_split_projection_and_mutable_graph(rows, carried, fused_norm):
     )
     for observed, reference in zip(captured, eager, strict=True):
         torch.testing.assert_close(observed, reference, atol=0, rtol=0)
+
+
+def test_ada_prenorm_reuses_binary_for_mixed_batch_lengths():
+    from vllm.model_executor.kernels.mhc.deepseek_v41 import _prenorm_project_kernel
+
+    # Only TOKENS varies. Include both aligned and unaligned final tiles.
+    width, n, splits = 20480, 24, 4
+    x = torch.empty((64, width), dtype=torch.bfloat16, device="cuda")
+    fn = torch.empty((n, width), dtype=torch.float32, device="cuda")
+    mixed = torch.empty((splits, 64, n), dtype=torch.float32, device="cuda")
+    squared = torch.empty((splits, 64), dtype=torch.float32, device="cuda")
+    hashes = {
+        _prenorm_project_kernel.warmup(
+            x,
+            fn,
+            mixed,
+            squared,
+            rows,
+            width,
+            n,
+            splits,
+            16,
+            64,
+            grid=((rows + 15) // 16, splits),
+            num_warps=4,
+            num_stages=2,
+        ).hash
+        for rows in (32, 33, 64)
+    }
+    assert len(hashes) == 1
