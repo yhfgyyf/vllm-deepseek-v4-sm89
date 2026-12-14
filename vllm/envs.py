@@ -199,6 +199,8 @@ if TYPE_CHECKING:
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
     VLLM_DEEPSEEK_V41_B12X: bool = False
     VLLM_DSV41_INDEXER_TP4: bool = False
+    VLLM_DSV41_INDEXER_GROUP_SIZE: int = 1
+    VLLM_DSV41_PREFILL_ROW_GROUPS: int = 1
     VLLM_DSV41_INLINE_WOB_QUANT: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
@@ -474,6 +476,24 @@ def env_with_choices(
         return value
 
     return _get_validated_env
+
+
+def _dsv41_indexer_group_size() -> int:
+    # The original public switch enables a group of four. An explicit size
+    # takes precedence, including 1 to turn sharding off.
+    value = os.getenv("VLLM_DSV41_INDEXER_GROUP_SIZE")
+    if value is None:
+        return 4 if int(os.getenv("VLLM_DSV41_INDEXER_TP4", "0")) else 1
+    if value not in ("1", "2", "4", "8"):
+        raise ValueError("VLLM_DSV41_INDEXER_GROUP_SIZE must be 1, 2, 4 or 8")
+    return int(value)
+
+
+def _dsv41_prefill_row_groups() -> int:
+    value = os.getenv("VLLM_DSV41_PREFILL_ROW_GROUPS", "1")
+    if value not in ("1", "4"):
+        raise ValueError("VLLM_DSV41_PREFILL_ROW_GROUPS must be 1 or 4")
+    return int(value)
 
 
 def env_list_with_choices(
@@ -1751,7 +1771,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DEEPSEEK_V41_B12X": lambda: bool(
         int(os.getenv("VLLM_DEEPSEEK_V41_B12X", "0"))
     ),
-    # Split replicated V4.1 indexer rows within contiguous four-rank TP groups.
+    # Rank count within each group that shards replicated indexer queries.
+    "VLLM_DSV41_INDEXER_GROUP_SIZE": _dsv41_indexer_group_size,
+    # Four token partitions, each with two head-sharded ranks in a TP8 group.
+    "VLLM_DSV41_PREFILL_ROW_GROUPS": _dsv41_prefill_row_groups,
+    # Legacy shorthand for VLLM_DSV41_INDEXER_GROUP_SIZE=4.
     "VLLM_DSV41_INDEXER_TP4": lambda: bool(
         int(os.getenv("VLLM_DSV41_INDEXER_TP4", "0"))
     ),

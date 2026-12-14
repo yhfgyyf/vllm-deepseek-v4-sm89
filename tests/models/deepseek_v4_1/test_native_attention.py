@@ -22,6 +22,7 @@ from vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse import (
     DeepseekV41NativeSWABackend,
     DeepseekV41NativeSWAMetadataBuilder,
 )
+from vllm.models.deepseek_v4_1.nvidia.prefill_row_parallel import prefill_row_slices
 from vllm.models.deepseek_v4_1.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
     deepseek_v41_layer_type,
@@ -635,3 +636,22 @@ def test_v41_dspark_context_uses_native_swa_writer(monkeypatch):
     assert seen_cos_sin is cos_sin_cache
     assert seen_cache is cache
     assert seen_slots is slots
+
+
+@pytest.mark.parametrize("decode", [0, 1, 8, 24])
+@pytest.mark.parametrize("prefill", [2048, 2049, 2055, 8184, 8192])
+def test_prefill_row_slices_reconstruct_tp8_order(decode, prefill):
+    prefix = decode + prefill % 8
+    gathered = list(range(prefix))
+    for rank in range(8):
+        length, local, swa = prefill_row_slices(decode, prefill, rank)
+        assert length == prefix
+        assert swa.start + decode == local.start
+        assert swa.stop + decode == local.stop
+        assert local.stop - local.start == (prefill // 8) * 2
+        if rank % 2:
+            assert local == prefill_row_slices(decode, prefill, rank - 1)[1]
+        # Reduce-scatter returns the first or second half of this pair's rows.
+        start = local.start + (rank % 2) * (prefill // 8)
+        gathered.extend(range(start, start + prefill // 8))
+    assert gathered == list(range(decode + prefill))

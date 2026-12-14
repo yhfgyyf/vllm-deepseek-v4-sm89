@@ -288,3 +288,37 @@ the native path was faster, so fusion is restricted to 1–32 tokens. Native
 TF32x3 prenorm, delayed collapse, and Engram injection boundaries remain.
 Both paths were compared to FP64 equations; partial operator comparisons do
 not establish full-model output equivalence.
+
+## Row-parallel CED encoder attention on eight SM89 GPUs
+
+Set the following variables in every worker's environment before launch.
+The target and DSpark draft use TP8. The engine's prefill and decode context
+parallel sizes must both be one. This path supports a single TP8 replica.
+
+```bash
+export VLLM_DSV41_INDEXER_GROUP_SIZE=2
+export VLLM_DSV41_PREFILL_ROW_GROUPS=4
+export VLLM_DSV41_INLINE_WOB_QUANT=1
+export FLASHINFER_DSV41_PAIRED_SWA=0
+```
+
+| Variable | Values | Behavior |
+| --- | --- | --- |
+| `VLLM_DSV41_INDEXER_GROUP_SIZE` | 1, 2, 4, 8 | Ranks per contiguous group for replicated indexer queries. The width must divide TP. The default is 1. The legacy `VLLM_DSV41_INDEXER_TP4=1` selects 4 if the numeric variable is absent. An explicit numeric value takes precedence. |
+| `VLLM_DSV41_PREFILL_ROW_GROUPS` | 1, 4 | Number of row partitions for eligible SM89 CED encoder prefill. The default of 1 uses ordinary TP attention. Four partitions use two complementary head shards per partition. |
+
+With four partitions, encoder layers 0–19 split steps containing at least
+2048 prefill rows. Each adjacent TP pair computes one quarter of the aligned
+prefill rows and each rank handles 32 of 64 query heads. A pair-local
+reduce-scatter and an eight-rank all-gather reconstruct the hidden states in
+scheduler row order. Decode rows and the leading zero to seven unaligned
+prefill rows use TP8. Smaller steps, multimodal visibility masks and decoder
+layers use their ordinary attention path. The indexer group width is independent
+of the attention decomposition.
+
+Each rank holds the regrouped encoder projection weights in pinned host memory
+and prefetches them through two alternating device slots. This staging adds
+host and device memory usage. The layout shares the existing native cache
+formats, attention kernel, indexer and MXFP8 projection kernels. Set
+`VLLM_DSV41_PREFILL_ROW_GROUPS=1` and restart to compare ordinary TP8 attention
+while keeping the same indexer width.

@@ -15,6 +15,7 @@ from vllm.models.deepseek_v4_1.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4_1.common.ops import (
     compute_global_topk_indices_and_lens,
 )
+from vllm.models.deepseek_v4_1.nvidia.prefill_row_parallel import PrefillRowParallel
 from vllm.models.deepseek_v4_1.sparse_mla import (
     DeepseekV41SparseMLABackend,
     DeepseekV41SparseMLAMetadata,
@@ -276,6 +277,7 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
 
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
+        self.prefill_row_parallel: PrefillRowParallel | None = None
         if not is_workspace_manager_initialized():
             return
         spec = vllm_config.speculative_config
@@ -313,6 +315,21 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
                 f"local query heads, got {num_heads}."
             )
         return num_heads
+
+    def process_weights_after_loading(self) -> None:
+        if self.prefill_row_parallel is not None:
+            self.prefill_row_parallel.prepare_weights(self)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        layout = self.prefill_row_parallel
+        if layout is not None and layout.eligible(self, positions):
+            return layout.forward(self, hidden_states, positions)
+        return super().forward(positions, hidden_states, llama_4_scaling)
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         del positions
@@ -355,6 +372,7 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
         positions: torch.Tensor,
         grouped_output: torch.Tensor,
         token_offset: int,
+        sinks: torch.Tensor | None = None,
     ) -> None:
         if q.dtype != torch.bfloat16 or q.shape[-1] != 512:
             raise ValueError("V4.1 native attention requires BF16 Q[..., 512].")
@@ -377,7 +395,7 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
             swa_slots,
             global_slots,
             self.scale,
-            sinks=self.attn_sink,
+            sinks=self.attn_sink if sinks is None else sinks,
             swa_page_stride_bytes=swa_cache.stride(0),
             swa_row_stride_bytes=swa_cache.stride(1),
             global_page_stride_bytes=(
@@ -400,6 +418,8 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
         kv: torch.Tensor,
         positions: torch.Tensor,
         output: torch.Tensor,
+        *,
+        prefill_limit: int | None = None,
     ) -> None:
         del kv
         if output.shape != q.shape or output.dtype != q.dtype:
@@ -456,6 +476,13 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
             )
 
         prefill_tokens = swa_metadata.num_prefill_tokens
+        if prefill_limit is not None:
+            if (
+                not 0 <= prefill_limit <= prefill_tokens
+                or q.shape[0] != decode_tokens + prefill_limit
+            ):
+                raise ValueError("Invalid prefill length for the TP8 query prefix.")
+            prefill_tokens = prefill_limit
         if prefill_tokens:
             if swa_metadata.prefill_swa_indices is None:
                 raise RuntimeError("V4.1 prefill SWA slots are missing.")
@@ -471,7 +498,11 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
                 q[prefill_slice],
                 swa_cache,
                 global_cache,
-                swa_metadata.prefill_swa_indices,
+                (
+                    swa_metadata.prefill_swa_indices[:prefill_tokens]
+                    if prefill_limit is not None
+                    else swa_metadata.prefill_swa_indices
+                ),
                 global_slots,
                 output[prefill_slice],
                 positions[prefill_slice],

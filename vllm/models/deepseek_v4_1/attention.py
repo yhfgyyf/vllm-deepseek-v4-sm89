@@ -647,9 +647,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         both cache writes finish before sparse attention reads either cache.
         """
         attn_metadata = get_forward_context().attn_metadata
-        indexer = self.indexer
-        compressor = None if self.ced_global_kv_prebuilt else self.compressor
-        aux_streams = self.aux_stream_list
 
         def project_query_and_cache_kv() -> torch.Tensor:
             q = self._wq_b_proj(qr, qr_scale).view(
@@ -657,9 +654,45 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
             return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
-        index_q: torch.Tensor | None = None
-        index_q_scale: torch.Tensor | None = None
-        index_weights_out: torch.Tensor | None = None
+        q, (index_q, index_q_scale, index_weights_out) = (
+            self._prepare_query_and_indexer(
+                project_query_and_cache_kv,
+                qr,
+                qr_scale,
+                kv_score,
+                indexer_weights,
+                positions,
+            )
+        )
+
+        self._sparse_indexer_and_attn(
+            hidden_states,
+            index_q,
+            index_q_scale,
+            index_weights_out,
+            q,
+            kv,
+            positions,
+            o_padded,
+        )
+
+    def _prepare_query_and_indexer(
+        self,
+        project_query_and_cache_kv: Callable[[], torch.Tensor],
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None,
+        kv_score: torch.Tensor,
+        indexer_weights: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+    ]:
+        """Overlap Q/SWA and indexer preparation with compressor cache writes."""
+        indexer = self.indexer
+        compressor = None if self.ced_global_kv_prebuilt else self.compressor
+        aux_streams = self.aux_stream_list
+
         latent: torch.Tensor | None = None
         aux_stream = aux_streams[0] if aux_streams is not None else None
 
@@ -698,18 +731,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
         else:
             indexer_result = prepare_indexer()
-        index_q, index_q_scale, index_weights_out = indexer_result
-
-        self._sparse_indexer_and_attn(
-            hidden_states,
-            index_q,
-            index_q_scale,
-            index_weights_out,
-            q,
-            kv,
-            positions,
-            o_padded,
-        )
+        return q, indexer_result
 
     def _fused_wqa_wkv_gemm(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Override point: the ROCm layer preshuffles this weight in place, so
