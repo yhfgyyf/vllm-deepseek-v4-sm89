@@ -19,6 +19,11 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.ops import shardq
+from vllm.v1.attention.ops.dsv41_group_shardq import (
+    NativeSplit,
+    upload_indices,
+    upload_route,
+)
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     allocate_shardq_buffers,
@@ -47,6 +52,37 @@ def test_zigzag_split_partitions_tokens(world, lens):
         for idx in per_rank
     ]
     assert max(positions) - min(positions) <= sum(4 * n for n in lens)
+
+
+@pytest.mark.parametrize("decode_lens", [[], [1, 3]])
+def test_dsv41_group2_indexer_and_attention_row_order(decode_lens):
+    """Both builders must agree on prefill rows and preserve the decode prefix."""
+    device = torch.device("cpu")
+    nd = sum(decode_lens)
+    prefill_lens = [1027, 2051]
+    starts = torch.tensor([0, *decode_lens, *prefill_lens]).cumsum(0, dtype=torch.int32)
+    tokens = torch.arange(nd + sum(prefill_lens), dtype=torch.int32)
+    ids, counts = zigzag_split(np.array(prefill_lens), 2)
+
+    # Rank 0 owns the outer quarters and needs two padding slots before rank 1.
+    for rank, local_lens in enumerate(([513, 1025], [514, 1026])):
+        split = NativeSplit(nd, ids, counts, rank)
+        indices, local_starts = upload_indices(split, starts, device)
+        route = upload_route(split, device)
+
+        assert local_starts.diff().tolist() == decode_lens + local_lens
+        assert torch.equal(indices[:nd], tokens[:nd])
+        assert torch.equal(indices[nd:], route.full)
+        assert torch.equal(route.local + nd, route.full)
+        packed = (
+            tokens[route.decode :].index_select(0, route.pack).view(2, route.padded)
+        )
+        assert torch.equal(packed[rank, : route.rows], route.full)
+
+        # Poison the padding so an erroneous restore of row zero is observable.
+        packed[0, counts[0] :] = -1
+        restored = packed.flatten().index_select(0, route.unpack)
+        assert torch.equal(restored, tokens[nd:])
 
 
 @pytest.mark.parametrize("num_spec", [0, 2])

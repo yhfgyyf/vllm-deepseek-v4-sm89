@@ -1610,6 +1610,12 @@ def _replace_active_groups(
 
 _TP: GroupCoordinator | None = None
 _INDEXER: GroupCoordinator | None = None
+_DSV41_SHARDQ: GroupCoordinator | None = None
+
+
+def get_shardq_group() -> GroupCoordinator | None:
+    """The target model's optional pair of TP ranks for V4.1 prefill."""
+    return _DSV41_SHARDQ
 
 
 def get_indexer_group() -> GroupCoordinator | None:
@@ -1698,15 +1704,16 @@ def get_ep_group() -> GroupCoordinator:
 @contextmanager
 def use_draft_parallel_groups(tp: GroupCoordinator, ep: GroupCoordinator | None = None):
     """Temporarily select draft groups on a worker's execution thread."""
-    global _TP, _EP
-    old_tp, old_ep = _TP, _EP
-    _TP = tp
+    global _TP, _EP, _DSV41_SHARDQ
+    old_tp, old_ep, old_shardq = _TP, _EP, _DSV41_SHARDQ
+    # A draft forward can run on a subset of the target ranks.
+    _TP, _DSV41_SHARDQ = tp, None
     if ep is not None:
         _EP = ep
     try:
         yield
     finally:
-        _TP, _EP = old_tp, old_ep
+        _TP, _EP, _DSV41_SHARDQ = old_tp, old_ep, old_shardq
 
 
 _EPLB: GroupCoordinator | None = None
@@ -2227,6 +2234,39 @@ def initialize_model_parallel(
         group_name="tp",
     )
 
+    global _DSV41_SHARDQ
+    assert _DSV41_SHARDQ is None, "ShardQ group is already initialized"
+    shardq_size = envs.VLLM_DSV41_SHARDQ_GROUP_SIZE
+    if shardq_size not in (1, 2):
+        raise ValueError("VLLM_DSV41_SHARDQ_GROUP_SIZE must be 1 or 2")
+    if shardq_size == 2:
+        if envs.VLLM_DSV41_INDEXER_TP4:
+            raise ValueError(
+                "V4.1 ShardQ already shards indexer rows. "
+                "Disable VLLM_DSV41_INDEXER_TP4 to use it."
+            )
+        if (
+            tensor_model_parallel_size != 8
+            or pipeline_model_parallel_size != 1
+            or enable_elastic_ep
+            or decode_context_model_parallel_size != 1
+            or prefill_context_model_parallel_size != 1
+        ):
+            raise ValueError("V4.1 ShardQ requires TP8, PP1, no CP and no elastic EP")
+        # Both exchanges use torch.distributed directly on the device group.
+        _DSV41_SHARDQ = init_model_parallel_group(
+            [
+                ranks[i : i + 2]
+                for ranks in group_ranks
+                for i in range(0, len(ranks), 2)
+            ],
+            get_world_group().local_rank,
+            backend,
+            group_name="dsv41_shardq",
+            use_device_communicator=False,
+        )
+        logger.info("V4.1 ShardQ prefill group %s", _DSV41_SHARDQ.ranks)
+
     global _INDEXER
     assert _INDEXER is None, "indexer group is already initialized"
     if envs.VLLM_DSV41_INDEXER_TP4:
@@ -2562,6 +2602,11 @@ def get_node_count() -> int:
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _TP, _ETP
+
+    global _DSV41_SHARDQ
+    if _DSV41_SHARDQ:
+        _DSV41_SHARDQ.destroy()
+    _DSV41_SHARDQ = None
 
     global _INDEXER
     if _INDEXER:
