@@ -158,6 +158,35 @@ adaptive verification and FULL graph settings remain in the repository's
 DeepSeek V4.1 launch examples. Recheck the actual context capacity and memory
 budget when deploying the new dependency stack.
 
+### Optional ShardQ Group2 on SM89
+
+Set `VLLM_DSV41_SHARDQ_GROUP_SIZE=2` to split the native V4.1 sparse
+prefill between adjacent ranks of a TP8 group. The default is `1` (off).
+Use PP1 with no context parallelism or elastic EP. The indexer TP4
+optimization also partitions query rows and cannot run alongside Group2.
+When adapting the L20 example, replace its indexer setting before starting
+the server.
+
+```bash
+export VLLM_DSV41_INDEXER_TP4=0
+export VLLM_DSV41_SHARDQ_GROUP_SIZE=2
+```
+
+Each pair scores its own zigzag slices of the prefill queries. An all-to-all
+gives each rank 16 query heads for its local rows. FlashInfer reads the
+existing KV cache and the inverse exchange restores the eight-head layout
+for the output projection. Decode rows in mixed batches, pure sliding-window
+layers and draft forwards keep their original layout.
+
+The native path requires `sparse_mla_shard_q` and at least
+`sparse_mla_shard_q_min_tokens` prefill tokens in the scheduling step
+(default 1024). Short contexts that can bypass indexer scoring, noncausal
+steps and full mixed CUDA graphs keep the original path. The threshold
+applies to a scheduling step, not to total prompt length. The cost of two
+exchanges per sparse layer can outweigh the savings for short contexts.
+Compare throughput and tail latency on your own prompt mix. To disable
+Group2, unset the variable and restart the server.
+
 ## Validation scope
 
 The 2026-11-09 validation used L20 (SM89) and RTX PRO 6000 (SM120), both with

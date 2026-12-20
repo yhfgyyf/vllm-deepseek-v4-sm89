@@ -5,11 +5,15 @@
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
+import torch.distributed as dist
 
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.dsv41_shardq import grouped_to_heads, q_to_tokens
+from vllm.distributed.parallel_state import get_shardq_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.kernels import deepseek_v41_b12x
 from vllm.models.deepseek_v4_1.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4_1.common.ops import (
@@ -23,16 +27,27 @@ from vllm.models.deepseek_v4_1.sparse_mla import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
+from vllm.v1.attention.backend import (
+    AttentionCGSupport,
+    CommonAttentionMetadata,
+    MultipleOf,
+)
 from vllm.v1.attention.backends.mla.compressor_utils import get_dspark_swa_index_width
 from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWABackend,
     _get_mm_prefix_swa_index_width,
 )
+from vllm.v1.attention.ops.dsv41_group_shardq import (
+    NativeRoute,
+    build_native_split,
+    upload_route,
+)
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
 )
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -249,6 +264,27 @@ class DeepseekV41NativeSWAMetadataBuilder(DeepseekV41SparseSWAMetadataBuilder):
         if capacity is not None:
             self.decode_threshold = capacity
 
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+        replay_start: torch.Tensor | None = None,
+    ) -> "DeepseekSparseSWAMetadata":
+        metadata = super().build(
+            common_prefix_len, common_attn_metadata, fast_build, replay_start
+        )
+        split = build_native_split(common_attn_metadata, self.vllm_config)
+        if split is not None:
+            if (
+                split.num_decode_tokens != metadata.num_decode_tokens
+                or len(split.token_ids) != metadata.num_prefill_tokens
+            ):
+                raise RuntimeError("Inconsistent native ShardQ and SWA row boundaries")
+            # CED can clamp the SWA slots after build(), so gather them in forward.
+            metadata.dsv41_shardq = upload_route(split, self.device)
+        return metadata
+
     def build_tile_scheduler(self, num_decode_tokens: int):
         # The native mixed-attention kernel does not consume FlashMLA plans.
         return super().build_tile_scheduler(0)
@@ -276,6 +312,7 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
 
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
+        self._shardq_sinks: torch.Tensor | None = None
         if not is_workspace_manager_initialized():
             return
         spec = vllm_config.speculative_config
@@ -305,6 +342,10 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
             ((workspace_bytes,), torch.uint8),
         )
 
+    def process_weights_after_loading(self) -> None:
+        # Rebuild the gathered sink values on the first prefill after a reload.
+        self._shardq_sinks = None
+
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         if num_heads not in (8, 16, 32):
@@ -328,6 +369,7 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
         metadata: DeepseekV41SparseMLAMetadata,
         swa_metadata: "DeepseekSparseSWAMetadata",
         token_slice: slice,
+        original_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.topk_indices_buffer is None:
             raise RuntimeError("V4.1 compressed attention requires indexer top-k.")
@@ -335,12 +377,20 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
             raise RuntimeError("V4.1 attention request mapping is missing.")
         if swa_metadata.is_valid_token is None:
             raise RuntimeError("V4.1 attention validity metadata is missing.")
+        owners = swa_metadata.token_to_req_indices
+        valid = swa_metadata.is_valid_token
+        # ShardQ stores compact top-k rows, but keeps the original KV layout.
+        if original_rows is None:
+            owners, valid = owners[token_slice], valid[token_slice]
+        else:
+            owners = owners.index_select(0, original_rows)
+            valid = valid.index_select(0, original_rows)
         slots, _ = compute_global_topk_indices_and_lens(
             self.topk_indices_buffer[token_slice],
-            swa_metadata.token_to_req_indices[token_slice],
+            owners,
             metadata.block_table,
             metadata.block_size // self.compress_ratio,
-            swa_metadata.is_valid_token[token_slice],
+            valid,
         )
         return slots
 
@@ -355,6 +405,7 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
         positions: torch.Tensor,
         grouped_output: torch.Tensor,
         token_offset: int,
+        sinks: torch.Tensor | None = None,
     ) -> None:
         if q.dtype != torch.bfloat16 or q.shape[-1] != 512:
             raise ValueError("V4.1 native attention requires BF16 Q[..., 512].")
@@ -377,7 +428,7 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
             swa_slots,
             global_slots,
             self.scale,
-            sinks=self.attn_sink,
+            sinks=self.attn_sink if sinks is None else sinks,
             swa_page_stride_bytes=swa_cache.stride(0),
             swa_row_stride_bytes=swa_cache.stride(1),
             global_page_stride_bytes=(
@@ -392,6 +443,61 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
             cos_sin=self.rotary_emb.cos_sin_cache,
             grouped_out=grouped_output,
             token_offset=token_offset,
+        )
+
+    def _run_shardq(
+        self,
+        plan: NativeRoute,
+        q: torch.Tensor,
+        swa_cache: torch.Tensor,
+        global_cache: torch.Tensor,
+        metadata: DeepseekV41SparseMLAMetadata,
+        swa_metadata: "DeepseekSparseSWAMetadata",
+        positions: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        group = get_shardq_group()
+        if (
+            group is None
+            or group.world_size != plan.group_size
+            or group.rank_in_group != plan.rank
+            or q.shape[1:] != (8, 512)
+            or self.n_local_groups != 1
+        ):
+            raise RuntimeError("Unexpected native ShardQ head or group layout")
+        nd, rows = plan.decode, plan.rows
+        if self._shardq_sinks is None:
+            # Gather the learned sinks in the same head order as Q.
+            sinks = self.attn_sink.new_empty(8 * plan.group_size)
+            dist.all_gather_into_tensor(sinks, self.attn_sink, group=group.device_group)
+            self._shardq_sinks = sinks
+            logger.info_once("Using Group2 ShardQ for native V4.1 sparse prefill")
+
+        assert swa_metadata.prefill_swa_indices is not None
+        local_q = q_to_tokens(q[nd:].index_select(0, plan.pack))[:rows]
+        global_slots = self._global_slots(
+            metadata, swa_metadata, slice(nd, nd + rows), plan.full
+        )
+        # The fused inverse-RoPE epilogue stores one contiguous block of
+        # eight heads per source rank, exactly the reverse all-to-all layout.
+        grouped = q.new_empty((plan.group_size, rows, 4096))
+        self._run_native(
+            local_q,
+            swa_cache,
+            global_cache,
+            swa_metadata.prefill_swa_indices.index_select(0, plan.local),
+            global_slots,
+            grouped.view_as(local_q),
+            positions.index_select(0, plan.full),
+            grouped,
+            token_offset=0,
+            sinks=self._shardq_sinks,
+        )
+        if rows < plan.padded:
+            grouped = torch.nn.functional.pad(grouped, (0, 0, 0, plan.padded - rows))
+        recv = grouped_to_heads(grouped)
+        torch.index_select(
+            recv, 0, plan.unpack, out=output[nd : nd + plan.unpack.numel()]
         )
 
     def forward_mqa(
@@ -464,6 +570,19 @@ class DeepseekV41NativeMixedAttention(DeepseekV4Attention):
                 global_slots = None
             else:
                 assert global_metadata is not None
+                if swa_metadata.dsv41_shardq is not None:
+                    assert global_cache is not None
+                    self._run_shardq(
+                        swa_metadata.dsv41_shardq,
+                        q,
+                        swa_cache,
+                        global_cache,
+                        global_metadata,
+                        swa_metadata,
+                        positions,
+                        output,
+                    )
+                    return
                 global_slots = self._global_slots(
                     global_metadata, swa_metadata, prefill_slice
                 )

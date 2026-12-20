@@ -49,6 +49,7 @@ from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.dsv41_group_shardq import build_native_split, upload_indices
 from vllm.v1.attention.ops.shardq import build_shardq_split
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -1691,7 +1692,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 else seq_lens_cpu
             )
             positions = shardq_gather_indices = None
-            if self.use_shardq and (
+            if isinstance(self, DeepseekV41NativeIndexerMetadataBuilder) and (
+                native_split := build_native_split(
+                    common_attn_metadata, self.vllm_config
+                )
+            ):
+                assert num_decode_tokens <= native_split.num_decode_tokens
+                shardq_gather_indices, query_start_loc_cpu = upload_indices(
+                    native_split, query_start_loc_cpu[: num_reqs + 1], self.device
+                )
+                query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
+            elif self.use_shardq and (
                 split := build_shardq_split(common_attn_metadata, self.vllm_config)
             ):
                 # Tokens this builder counts as decodes stay in place there.
@@ -1712,16 +1723,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 shardq_gather_indices = self.shardq_gather_indices.copy_to_gpu(
                     num_indices
                 )
-                # Chunk only these tokens, each at its position, and renumber
-                # the requests' query ranges (the decodes' stay put).
-                token_to_req = torch.searchsorted(
-                    query_start_loc[1 : num_reqs + 1], shardq_gather_indices, right=True
-                )
-                positions = (
-                    shardq_gather_indices
-                    + seq_lens[token_to_req]
-                    - query_start_loc[token_to_req + 1]
-                )
                 query_start_loc_cpu = torch.searchsorted(
                     indices_cpu,
                     query_start_loc_cpu[: num_reqs + 1],
@@ -1729,6 +1730,18 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     out=self.shardq_query_start_loc.cpu[: num_reqs + 1],
                 )
                 query_start_loc = self.shardq_query_start_loc.copy_to_gpu(num_reqs + 1)
+            if shardq_gather_indices is not None:
+                # Causal bounds use the original positions, even though chunks
+                # and query starts now index the compact rows.
+                original_starts = common_attn_metadata.query_start_loc
+                token_to_req = torch.searchsorted(
+                    original_starts[1 : num_reqs + 1], shardq_gather_indices, right=True
+                )
+                positions = (
+                    shardq_gather_indices
+                    + seq_lens[token_to_req]
+                    - original_starts[token_to_req + 1]
+                )
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )

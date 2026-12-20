@@ -679,6 +679,12 @@ def _dsv41_native_indexer(
 
     if attn_metadata.num_prefills > 0:
         assert attn_metadata.prefill is not None
+        if (indices := attn_metadata.prefill.shardq_gather_indices) is not None:
+            # Chunks, candidates and attention share this compact row order.
+            # The replicated decode prefix stays in place.
+            q_quant = q_quant.index_select(0, indices)
+            q_scale = q_scale.index_select(0, indices)
+            weights = weights.index_select(0, indices)
         for chunk in attn_metadata.prefill.chunks:
             reads_candidates = candidate_blocks is not None and not candidate_write
             if reads_candidates:
@@ -1196,7 +1202,12 @@ def sparse_attn_indexer(
     # [:num_tokens, :topk] region earlier in this forward, so skip the redundant
     # fill.
     if not skip_topk_buffer_clear:
-        topk_indices_buffer[: hidden_states.shape[0]] = -1
+        clear_rows = hidden_states.shape[0]
+        if use_v41_native and attn_metadata_narrowed.prefill is not None:
+            indices = attn_metadata_narrowed.prefill.shardq_gather_indices
+            if indices is not None:
+                clear_rows = indices.numel()
+        topk_indices_buffer[:clear_rows] = -1
     if use_v41_native:
         assert q_scale is not None
         return _dsv41_native_indexer(
