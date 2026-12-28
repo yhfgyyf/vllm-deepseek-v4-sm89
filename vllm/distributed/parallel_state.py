@@ -1610,10 +1610,17 @@ def _replace_active_groups(
 
 _TP: GroupCoordinator | None = None
 _INDEXER: GroupCoordinator | None = None
+_DSV41_PREFILL_HEAD_GROUP: torch.distributed.ProcessGroup | None = None
+
+
+def get_dsv41_prefill_head_group() -> torch.distributed.ProcessGroup:
+    """The two TP ranks reducing output for the same prefill rows."""
+    assert _DSV41_PREFILL_HEAD_GROUP is not None
+    return _DSV41_PREFILL_HEAD_GROUP
 
 
 def get_indexer_group() -> GroupCoordinator | None:
-    """Return the optional four-rank group for replicated V4.1 index queries."""
+    """Return the optional row-sharding group for replicated V4.1 index queries."""
     if _INDEXER is None or _TP is None:
         return None
     # A smaller draft TP group may execute on only part of this subgroup.
@@ -2229,18 +2236,22 @@ def initialize_model_parallel(
 
     global _INDEXER
     assert _INDEXER is None, "indexer group is already initialized"
-    if envs.VLLM_DSV41_INDEXER_TP4:
+    indexer_size = envs.VLLM_DSV41_INDEXER_GROUP_SIZE
+    if indexer_size > 1:
         if (
             enable_elastic_ep
-            or tensor_model_parallel_size % 4
+            or tensor_model_parallel_size % indexer_size
             or decode_context_model_parallel_size != 1
             or prefill_context_model_parallel_size != 1
         ):
-            raise ValueError("V4.1 indexer TP4 requires TP divisible by 4 and no CP")
+            raise ValueError(
+                f"V4.1 indexer group size {indexer_size} must divide TP "
+                "and requires no CP or elastic EP"
+            )
         indexer_ranks = [
-            ranks[start : start + 4]
+            ranks[start : start + indexer_size]
             for ranks in group_ranks
-            for start in range(0, len(ranks), 4)
+            for start in range(0, len(ranks), indexer_size)
         ]
         _INDEXER = init_model_parallel_group(
             indexer_ranks,
@@ -2248,6 +2259,29 @@ def initialize_model_parallel(
             backend,
             group_name="dsv41_indexer",
         )
+        logger.info("V4.1 indexer row group size=%d", indexer_size)
+
+    global _DSV41_PREFILL_HEAD_GROUP
+    if envs.VLLM_DSV41_PREFILL_ROW_GROUPS == 4:
+        if (
+            world_size != 8
+            or tensor_model_parallel_size != 8
+            or prefill_context_model_parallel_size != 1
+            or decode_context_model_parallel_size != 1
+            or enable_elastic_ep
+        ):
+            raise ValueError(
+                "V4.1 prefill row sharding requires a single TP8 replica "
+                "with no CP or elastic EP"
+            )
+        # Every rank creates the NCCL pairs in the same order. Only the pair
+        # containing the local rank is used or explicitly destroyed.
+        for ranks in group_ranks:
+            for start in range(0, len(ranks), 2):
+                pair = ranks[start : start + 2]
+                group = torch.distributed.new_group(ranks=pair, backend="nccl")
+                if get_world_group().rank in pair:
+                    _DSV41_PREFILL_HEAD_GROUP = group
 
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"
@@ -2562,6 +2596,11 @@ def get_node_count() -> int:
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _TP, _ETP
+
+    global _DSV41_PREFILL_HEAD_GROUP
+    if _DSV41_PREFILL_HEAD_GROUP is not None:
+        torch.distributed.destroy_process_group(_DSV41_PREFILL_HEAD_GROUP)
+        _DSV41_PREFILL_HEAD_GROUP = None
 
     global _INDEXER
     if _INDEXER:

@@ -625,3 +625,49 @@ class TestVllmMaxNSequences:
 
         with pytest.raises(VLLMValidationError, match="n must be at most 128"):
             SamplingParams(n=129)
+
+
+@pytest.mark.parametrize(
+    ("legacy", "width", "expected"),
+    [
+        (None, None, 1),
+        ("0", None, 1),
+        ("1", None, 4),
+        ("1", "1", 1),
+        ("1", "2", 2),
+        ("0", "4", 4),
+        (None, "8", 8),
+    ],
+)
+def test_dsv41_indexer_group_size(monkeypatch, legacy, width, expected):
+    for key, value in (
+        ("VLLM_DSV41_INDEXER_TP4", legacy),
+        ("VLLM_DSV41_INDEXER_GROUP_SIZE", width),
+    ):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    assert expected == envs.VLLM_DSV41_INDEXER_GROUP_SIZE
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "expected"),
+    [
+        ("VLLM_DSV41_INDEXER_GROUP_SIZE", "3", None),
+        ("VLLM_DSV41_PREFILL_ROW_GROUPS", None, 1),
+        ("VLLM_DSV41_PREFILL_ROW_GROUPS", "1", 1),
+        ("VLLM_DSV41_PREFILL_ROW_GROUPS", "4", 4),
+        ("VLLM_DSV41_PREFILL_ROW_GROUPS", "2", None),
+    ],
+)
+def test_dsv41_layout_settings(monkeypatch, name, value, expected):
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    if expected is None:
+        with pytest.raises(ValueError, match=name):
+            getattr(envs, name)
+    else:
+        assert getattr(envs, name) == expected

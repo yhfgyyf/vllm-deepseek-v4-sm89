@@ -9,13 +9,14 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op, eager_bypass_custom_op
 
 
-@triton.jit
+# Batch length varies across chunk tails and mixed prefill/decode steps.
+@triton.jit(do_not_specialize=["TOKENS"], do_not_specialize_on_alignment=["TOKENS"])
 def _prenorm_project_kernel(
     x,
     weight,
     mixed,
     squared,
-    TOKENS: tl.constexpr,
+    TOKENS,
     K: tl.constexpr,
     N: tl.constexpr,
     SPLITS: tl.constexpr,

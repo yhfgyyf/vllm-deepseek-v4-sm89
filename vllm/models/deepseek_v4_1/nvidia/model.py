@@ -84,6 +84,7 @@ from vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse import (
     DeepseekV41NativeMixedAttention,
 )
 from vllm.models.deepseek_v4_1.nvidia.pp_state import copy_cache_rows, pp_payload_shapes
+from vllm.models.deepseek_v4_1.nvidia.prefill_row_parallel import PrefillRowParallel
 from vllm.models.deepseek_v4_1.nvidia.router import DeepseekV41TopKBiasRouter
 from vllm.models.deepseek_v41.common.engram import (
     Engram,
@@ -581,6 +582,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ),
             prefix=f"{prefix}.layers",
         )
+
+        if envs.VLLM_DSV41_PREFILL_ROW_GROUPS == 4:
+            if not self.ced_enabled or not current_platform.is_device_capability(89):
+                raise ValueError("V4.1 prefill row sharding requires CED on SM89")
+            # The encoder shares one pair of GPU weight buffers per model.
+            layout = PrefillRowParallel()
+            for layer in self.layers[: layout.NUM_ENCODER_LAYERS]:
+                layer.attn.prefill_row_parallel = layout
 
         self.engram_batch = EngramBatch.create(
             [
